@@ -128,6 +128,37 @@ if IsDuplicityVersion() then
         ply.Functions.RemoveMoney(account, amount)
         return true
     end
+
+    --- Check if player can perform action on entity (ownership + bypass jobs)
+    ---@param src number Player source
+    ---@param ownerCitizenid string The citizenid of the entity owner
+    ---@param bypassJobs table|nil List of jobs that can bypass ownership (default: Config.Weed.ownership.bypassJobs)
+    ---@return boolean canPerformAction
+    ---@return string|nil errorReason ('not_owner' or 'no_bypass')
+    function M.canPerformAction(src, ownerCitizenid, bypassJobs)
+        local citizenid = M.id(src)
+
+        -- Check if player is the owner
+        if citizenid == ownerCitizenid then
+            return true
+        end
+
+        -- Check if player has bypass job
+        bypassJobs = bypassJobs or (Config.Weed and Config.Weed.ownership and Config.Weed.ownership.bypassJobs) or {}
+
+        if #bypassJobs > 0 then
+            local playerJob = M.job(src)
+            if playerJob then
+                for _, jobName in ipairs(bypassJobs) do
+                    if playerJob.name == jobName then
+                        return true, 'bypass_job'
+                    end
+                end
+            end
+        end
+
+        return false, 'not_owner'
+    end
 else
     -- ───────────────────────── CLIENT (no-ops) ─────────────────────────
     local function noopWarn(fn)

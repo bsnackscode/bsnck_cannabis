@@ -90,6 +90,68 @@ CreateThread(function()
     end)
 
     bsnck.info('✓ Resource initialized and ready!')
+
+    -- ============================================================================
+    -- AUTO-CLEANUP SYSTEM FOR ABANDONED PROCESSING STATIONS
+    -- ============================================================================
+    -- Automatically removes drying racks/stations from players who haven't
+    -- logged in for X days (prevents database bloat over time)
+
+    if Config.Weed.processing and Config.Weed.processing.autoCleanupDays and Config.Weed.processing.autoCleanupDays > 0 then
+        CreateThread(function()
+            -- Wait for initial startup to complete
+            Wait(60000) -- Wait 1 minute after server start
+
+            while true do
+                Wait(3600000) -- Run every 1 hour
+
+                local cutoffDays = Config.Weed.processing.autoCleanupDays
+                local cutoffTime = os.time() - (cutoffDays * 24 * 60 * 60)
+
+                -- Query inactive players (adjust this query based on your framework's player table structure)
+                local inactivePlayers = db.query([[
+                    SELECT citizenid FROM players
+                    WHERE last_updated < FROM_UNIXTIME(?)
+                ]], { cutoffTime })
+
+                if inactivePlayers and #inactivePlayers > 0 then
+                    local totalRemoved = 0
+
+                    for _, playerData in ipairs(inactivePlayers) do
+                        -- Remove their processing stations
+                        local removed = db.execute([[
+                            DELETE FROM bsnck_cannabis_processing_stations
+                            WHERE citizenid = ?
+                        ]], { playerData.citizenid })
+
+                        if removed and removed > 0 then
+                            totalRemoved = totalRemoved + removed
+                        end
+                    end
+
+                    if totalRemoved > 0 then
+                        -- Reload racks to update cache
+                        Weed.loadDryingRacks()
+
+                        -- Sync to all clients
+                        local allRacks = {}
+                        for _, rack in pairs(activeDryingRacks or {}) do
+                            table.insert(allRacks, rack)
+                        end
+                        TriggerClientEvent(Constants.Events.SyncStations, -1, allRacks)
+
+                        bsnck.info(('Auto-cleanup: Removed %d abandoned stations from %d inactive players'):format(
+                            totalRemoved, #inactivePlayers
+                        ))
+                    end
+                end
+            end
+        end)
+
+        bsnck.info(('✓ Auto-cleanup enabled (removes stations from players inactive >%d days)'):format(Config.Weed.processing.autoCleanupDays))
+    else
+        bsnck.info('Auto-cleanup disabled in config')
+    end
 end)
 
 -- ============================================================================
