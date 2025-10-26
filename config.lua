@@ -386,6 +386,8 @@ Config.Weed = {
         updateIntervalSec = 60,   -- NEW: How often to check drying/curing timers
         maxStationsPerPlayer = 0, -- 0 = unlimited
 
+        -- Auto-cleanup for abandoned stations
+        autoCleanupDays = 7, -- Remove stations from players inactive for X days (0 = disabled)
 
         -- Drying Rack
         drying = {
@@ -422,6 +424,27 @@ Config.Weed = {
             duration = 1000,
             canCancel = true,
             budsPerBlunt = 2
+        }
+    },
+
+    --────────────── Ownership & Protection Settings ──────────────--
+    ownership = {
+        -- Harvest Protection
+        protectHarvest = true,  -- true = only owner can harvest, false = anyone can harvest
+
+        -- Destroy Protection
+        protectDestroy = true,  -- true = only owner can destroy, false = anyone can destroy
+
+        -- Care Actions (Water/Feed)
+        protectCare = false,    -- true = only owner can water/feed, false = anyone can help
+
+        -- Training Actions (LST/Trellis/FIM)
+        protectTraining = false, -- true = only owner can train, false = anyone can train
+
+        -- Allow specific jobs to bypass protection (for police raids, admin actions, etc.)
+        bypassJobs = {
+            'police',
+            'admin'
         }
     },
 }

@@ -9,6 +9,52 @@ local Constants = require 'helpers.constants'
 local Weed = {}
 
 -- ============================================================================
+-- RATE LIMITING SYSTEM (Prevent Spam/Exploits)
+-- ============================================================================
+
+-- Action cooldowns (in seconds)
+local ACTION_COOLDOWNS = {
+    water = 2,      -- 2 seconds between watering
+    feed = 2,       -- 2 seconds between feeding
+    harvest = 3,    -- 3 seconds between harvests
+    destroy = 2,    -- 2 seconds between destroys
+    lst = 3,        -- 3 seconds between LST applications
+    trellis = 3,    -- 3 seconds between trellis applications
+    fim = 3,        -- 3 seconds between FIM applications
+    plant = 3,      -- 3 seconds between planting seeds
+}
+
+-- Tracks last action time for each player
+local actionCooldowns = {}
+
+--- Check if player can perform action (cooldown check)
+---@param src number Player source
+---@param action string Action name (water, feed, harvest, etc.)
+---@param customCooldown number|nil Optional custom cooldown time in seconds
+---@return boolean canPerform
+---@return number|nil remainingCooldown Remaining cooldown time in seconds (if on cooldown)
+local function checkCooldown(src, action, customCooldown)
+    local cooldownTime = customCooldown or ACTION_COOLDOWNS[action] or 2
+    local key = ('%d_%s'):format(src, action)
+    local now = os.time()
+
+    if actionCooldowns[key] then
+        local elapsed = now - actionCooldowns[key]
+        if elapsed < cooldownTime then
+            local remaining = cooldownTime - elapsed
+            if Config.Debug then
+                bsnck.debug(('Cooldown active for src=%d, action=%s, remaining=%.1fs'):format(src, action, remaining))
+            end
+            return false, remaining
+        end
+    end
+
+    -- Set cooldown
+    actionCooldowns[key] = now
+    return true
+end
+
+-- ============================================================================
 -- PLAYER PROGRESSION SYSTEM (Level & XP)
 -- ============================================================================
 
@@ -549,28 +595,18 @@ local function updatePlantStats(plantId, deltaMinutes)
 
     plant.last_update = os.time()
 
-    -- Save to database (NO stage column - calculated on demand)
-    db.update([[
-        UPDATE bsnck_cannabis_active_plants
-        SET growth = ?, health = ?, hunger = ?, thirst = ?, last_update = ?
-        WHERE plant_id = ?
-    ]], {
-        plant.growth,
-        plant.health,
-        plant.hunger,
-        plant.thirst,
-        plant.last_update,
-        plantId
-    })
+    -- NOTE: Database update is now batched in growthTick() for performance
+    -- Individual updates have been removed to reduce DB load
 
     return true
 end
 
---- Growth tick - updates all plants
+--- Growth tick - updates all plants (with batched database updates)
 function Weed.growthTick()
     local now = os.time()
     local updated = 0
     local deadPlants = {}
+    local dbUpdates = {} -- Batch database updates
 
     for plantId, plant in pairs(activePlants) do
         local deltaSeconds = now - plant.last_update
@@ -587,10 +623,35 @@ function Weed.growthTick()
                         bsnck.debug(('Plant %s died and will be removed'):format(plantId))
                     end
                 else
+                    -- Add to batch update instead of immediate DB write
+                    table.insert(dbUpdates, {
+                        query = [[
+                            UPDATE bsnck_cannabis_active_plants
+                            SET growth = ?, health = ?, hunger = ?, thirst = ?, last_update = ?
+                            WHERE plant_id = ?
+                        ]],
+                        parameters = {
+                            plant.growth,
+                            plant.health,
+                            plant.hunger,
+                            plant.thirst,
+                            plant.last_update,
+                            plantId
+                        }
+                    })
+
                     -- Notify clients of update (only if alive)
                     notifyClientsPlantUpdated(plantId)
                 end
             end
+        end
+    end
+
+    -- Execute all database updates in a single transaction
+    if #dbUpdates > 0 then
+        local success = db.transaction(dbUpdates)
+        if not success then
+            bsnck.warn(('Failed to batch update %d plants in database'):format(#dbUpdates))
         end
     end
 
@@ -601,7 +662,9 @@ function Weed.growthTick()
     end
 
     if Config.Debug and updated > 0 then
-        bsnck.debug(('Weed.growthTick: Updated %d plants, removed %d dead plants'):format(updated, #deadPlants))
+        bsnck.debug(('Weed.growthTick: Updated %d plants (%d batched DB writes), removed %d dead plants'):format(
+            updated, #dbUpdates, #deadPlants
+        ))
     end
 end
 
@@ -803,6 +866,22 @@ RegisterNetEvent(Constants.Events.WaterPlant, function(plantId, reopenMenu)
     local inv = require 'helpers.inventory'
     local notify = require 'helpers.notify'
 
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'water')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectCare then
+        local canWater = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canWater then
+            notify.to(src, 'This is not your plant!', 'error', 3000)
+            return
+        end
+    end
+
     -- Check if watering can is required
     if Config.Weed.items.waterRequiresItem then
         local wateringCan = Constants.Items.WateringCan
@@ -887,6 +966,22 @@ RegisterNetEvent(Constants.Events.FeedPlant, function(plantId, reopenMenu)
 
     local inv = require 'helpers.inventory'
     local notify = require 'helpers.notify'
+
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'feed')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectCare then
+        local canFeed = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canFeed then
+            notify.to(src, 'This is not your plant!', 'error', 3000)
+            return
+        end
+    end
 
     -- Check if fertilizer is required
     if Config.Weed.items.feedRequiresItem then
@@ -973,6 +1068,26 @@ RegisterNetEvent(Constants.Events.HarvestPlant, function(plantId)
     if not plant then
         notify.to(src, 'Plant not found', 'error', 3000)
         return
+    end
+
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'harvest')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectHarvest then
+        local canHarvest, reason = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canHarvest then
+            if reason == 'bypass_job' then
+                notify.to(src, 'You seized this plant!', 'inform', 3000)
+            else
+                notify.to(src, 'This is not your plant!', 'error', 3000)
+                return
+            end
+        end
     end
 
     if plant.growth < 100 then
@@ -1160,8 +1275,25 @@ end)
 RegisterNetEvent(Constants.Events.ApplyLST, function(plantId)
     local src = source
     local plant = Weed.getPlant(plantId)
+    local notify = require 'helpers.notify'
 
     if not plant then return end
+
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'lst')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectTraining then
+        local canTrain = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canTrain then
+            notify.to(src, 'This is not your plant!', 'error', 3000)
+            return
+        end
+    end
 
     -- Calculate current stage using utility function
     local stage = bsnck.calculateGrowthStage(plant.growth, Config.Weed.growth.stageBreaks)
@@ -1171,7 +1303,6 @@ RegisterNetEvent(Constants.Events.ApplyLST, function(plantId)
 
     -- Check level requirement
     if not Weed.canUnlock(src, Config.Weed.lst.unlockLevel) then
-        local notify = require 'helpers.notify'
         notify.to(src, ('Requires Level %d'):format(Config.Weed.lst.unlockLevel), 'error', 3000)
         return
     end
@@ -1200,8 +1331,25 @@ end)
 RegisterNetEvent(Constants.Events.ApplyTrellis, function(plantId)
     local src = source
     local plant = Weed.getPlant(plantId)
+    local notify = require 'helpers.notify'
 
     if not plant then return end
+
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'trellis')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectTraining then
+        local canTrain = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canTrain then
+            notify.to(src, 'This is not your plant!', 'error', 3000)
+            return
+        end
+    end
 
     -- Calculate current stage using utility function
     local stage = bsnck.calculateGrowthStage(plant.growth, Config.Weed.growth.stageBreaks)
@@ -1211,7 +1359,6 @@ RegisterNetEvent(Constants.Events.ApplyTrellis, function(plantId)
 
     -- Check level requirement
     if not Weed.canUnlock(src, Config.Weed.trellis.unlockLevel) then
-        local notify = require 'helpers.notify'
         notify.to(src, ('Requires Level %d'):format(Config.Weed.trellis.unlockLevel), 'error', 3000)
         return
     end
@@ -1240,8 +1387,25 @@ end)
 RegisterNetEvent(Constants.Events.ApplyFIM, function(plantId)
     local src = source
     local plant = Weed.getPlant(plantId)
+    local notify = require 'helpers.notify'
 
     if not plant then return end
+
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'fim')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectTraining then
+        local canTrain = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canTrain then
+            notify.to(src, 'This is not your plant!', 'error', 3000)
+            return
+        end
+    end
 
     -- Calculate current stage using utility function
     local stage = bsnck.calculateGrowthStage(plant.growth, Config.Weed.growth.stageBreaks)
@@ -1251,7 +1415,6 @@ RegisterNetEvent(Constants.Events.ApplyFIM, function(plantId)
 
     -- Check level requirement
     if not Weed.canUnlock(src, Config.Weed.fim.unlockLevel) then
-        local notify = require 'helpers.notify'
         notify.to(src, ('Requires Level %d'):format(Config.Weed.fim.unlockLevel), 'error', 3000)
         return
     end
@@ -1280,16 +1443,34 @@ end)
 RegisterNetEvent(Constants.Events.DestroyPlant, function(plantId)
     local src = source
     local plant = Weed.getPlant(plantId)
+    local notify = require 'helpers.notify'
 
     if not plant then return end
 
-    -- NO OWNERSHIP CHECK - anyone can destroy any plant
+    -- Rate limiting check
+    local canPerform, remaining = checkCooldown(src, 'destroy')
+    if not canPerform then
+        notify.to(src, ('Please wait %.1f seconds'):format(remaining), 'error', 2000)
+        return
+    end
+
+    -- Ownership protection check (if enabled)
+    if Config.Weed.ownership.protectDestroy then
+        local canDestroy, reason = player.canPerformAction(src, plant.citizenid, Config.Weed.ownership.bypassJobs)
+        if not canDestroy then
+            if reason == 'bypass_job' then
+                notify.to(src, 'You destroyed an illegal plant!', 'inform', 3000)
+            else
+                notify.to(src, 'This is not your plant!', 'error', 3000)
+                return
+            end
+        end
+    end
 
     -- Remove plant
     Weed.removePlant(plantId)
     notifyClientsPlantRemoved(plantId)
 
-    local notify = require 'helpers.notify'
     notify.to(src, 'Plant destroyed', 'inform', 3000)
 end)
 
@@ -1706,13 +1887,6 @@ function Weed.getDryingRack(rackId)
     return activeDryingRacks[rackId]
 end
 
---- Get a drying rack by ID
----@param rackId string Rack ID
----@return table|nil rack
-function Weed.getDryingRack(rackId)
-    return activeDryingRacks[rackId]
-end
-
 --- Load racks from DB
 function Weed.loadDryingRacks()
     local racks = db.query('SELECT * FROM bsnck_cannabis_processing_stations WHERE station_type = ?', { 'drying_rack' })
@@ -1754,12 +1928,26 @@ end)
 
 AddEventHandler('playerDropped', function()
     local src = source
+
     -- Clean up planting cooldown to prevent memory leak
     if plantingCooldown[src] then
         plantingCooldown[src] = nil
         if Config.Debug then
             bsnck.debug(('Cleaned up planting cooldown for disconnected player %d'):format(src))
         end
+    end
+
+    -- Clean up action cooldowns
+    local cleanedCount = 0
+    for key in pairs(actionCooldowns) do
+        if key:match('^' .. src .. '_') then
+            actionCooldowns[key] = nil
+            cleanedCount = cleanedCount + 1
+        end
+    end
+
+    if Config.Debug and cleanedCount > 0 then
+        bsnck.debug(('Cleaned up %d action cooldowns for disconnected player %d'):format(cleanedCount, src))
     end
 end)
 
